@@ -30,7 +30,10 @@ rem ---------- 没找到，说清楚怎么办 ----------
 :no_python
 echo [错误] 没有可用的 Python，安装没继续。
 rem 用 PowerShell 探一下 PATH 上那个 python 的真实版本（排除商店假入口，避免弹窗）
-for /f "delims=" %%v in ('"%PS%" -NoProfile -Command "$c=Get-Command python -ErrorAction SilentlyContinue; if($c -and $c.Source -notmatch ''WindowsApps''){ & $c.Source -c ''import sys;print(sys.version.split()[0])'' }" 2^>nul') do set "TOONEW=%%v"
+rem 注意：for /f 里不能直接塞带引号的 powershell 全路径，cmd 会把引号拆坏，所以先落到临时文件再读
+"%PS%" -NoProfile -Command "$c=Get-Command python -ErrorAction SilentlyContinue; if($c -and $c.Source -notmatch 'WindowsApps'){ & $c.Source -c 'import sys;print(sys.version.split()[0])' }" >"%TEMP%\qishui_pyver.txt" 2>nul
+if exist "%TEMP%\qishui_pyver.txt" for /f "usebackq delims=" %%v in ("%TEMP%\qishui_pyver.txt") do if not defined TOONEW set "TOONEW=%%v"
+if exist "%TEMP%\qishui_pyver.txt" del /q "%TEMP%\qishui_pyver.txt" >nul 2>&1
 if defined TOONEW (
     echo        你这台电脑上的 python 是 %TOONEW% 版，太新了。
     echo        这个脚本需要 3.9 ~ 3.12 的版本，3.13 和 3.14 都用不了。
@@ -206,15 +209,21 @@ rem 三态：0=签名有效且是 PSF 签的；1=签名无效（真危险）；2
 if errorlevel 2 goto :ai_cert_unknown
 if errorlevel 1 goto :ai_dl_bad
 
+:ai_pick_dir
+call :pick_target
+
 :ai_do_install
 echo 开始安装（安静模式，1~2 分钟，别关窗口）...
-"%INS%" /quiet InstallAllUsers=0 PrependPath=0 Include_test=0 Include_launcher=0 Include_doc=0 Shortcuts=0 AssociateFiles=0 /log "%~dp0python_install.log"
+echo   目标目录：%TARGETDIR%
+"%INS%" /quiet InstallAllUsers=0 TargetDir="%TARGETDIR%" PrependPath=0 Include_test=0 Include_launcher=0 Include_doc=0 Shortcuts=0 AssociateFiles=0 /log "%~dp0python_install.log"
 del /q "%INS%" >nul 2>&1
-echo 安装完成，重新找一遍...
-call :scan
+if exist "%TARGETDIR%\python.exe" set "PYEXE=%TARGETDIR%\python.exe"
+if not defined PYEXE call :scan
 if not defined PYEXE goto :ai_inst_fail
 echo 装好了，路径是：
 echo   %PYEXE%
+rem 记下来，以后不用再扫一遍（换 Python 时删掉这个文件即可）
+(echo %PYEXE%)>"%~dp0python_path.txt"
 goto :eof
 
 :ai_dl_fail
@@ -236,7 +245,7 @@ set /p "SEL2=输入 1 / 2 后回车（直接回车 = 2）："
 set "SEL2=%SEL2: =%"
 if not "%SEL2%"=="1" goto :ai_cert_abort
 echo 好，继续安装。
-goto :ai_do_install
+goto :ai_pick_dir
 
 :ai_cert_abort
 del /q "%INS%" >nul 2>&1
@@ -254,7 +263,10 @@ goto :eof
 echo.
 echo [错误] 安装程序跑完了，但没找到 Python。
 echo        可能被安全软件拦了，或者装到了别的位置。
-echo        可以选 3，把 python.exe 的路径直接告诉脚本。
+echo        去 %TARGETDIR% 看一眼有没有 python.exe；
+echo        有就选 3 把它的路径告诉脚本，没有就选 2 自己去官网装。
+echo        另外：如果你这台电脑本来就装过 Python 3.12，只是不在常见目录里，
+echo        也会走到这里（安装程序认为已安装就不重复装），直接选 3 指路径最快。
 goto :eof
 
 rem ---- 下载一个文件，成功就把地址记在 DL 里 ----
@@ -290,13 +302,90 @@ rem ---- 选项 3：用户自己指路径 ----
 set "PYPATH="
 set /p "PYPATH=把 python.exe 的完整路径粘进来（或把文件拖进这个窗口）后回车："
 if not defined PYPATH goto :eof
-set PYPATH=%PYPATH:"=%
+rem 去掉拖文件带进来的引号和末尾空格
+set "PYPATH=%PYPATH:"=%"
+:trim_tail
+if not defined PYPATH goto :eof
+if not "%PYPATH:~-1%"==" " goto :trim_done
+set "PYPATH=%PYPATH:~0,-1%"
+goto :trim_tail
+:trim_done
 call :try "%PYPATH%"
 if not defined PYEXE goto :ai_path_bad
-echo %PYPATH%>"%~dp0python_path.txt"
+(echo %PYPATH%)>"%~dp0python_path.txt"
 echo 记住了，以后自动用它：%PYPATH%
 goto :eof
 
 :ai_path_bad
 echo 这个路径用不了：可能文件不存在，或者版本不在 3.9 ~ 3.12 之间。
+goto :eof
+rem ============================================================
+rem  装哪里：默认位置 or 用户自己指定（要校验路径，避免中文/空格坑）
+rem ============================================================
+:pick_target
+set "TARGETDIR=%LOCALAPPDATA%\Programs\Python\Python312"
+echo.
+echo ==========================================
+echo   把 Python 装到哪个目录？
+echo ==========================================
+echo   1  默认位置（推荐，直接回车就是它）
+echo        %TARGETDIR%
+echo        在你自己的用户目录下，不需要管理员权限，最省事
+echo   2  我自己指定一个目录（比如 D:\Python312）
+echo        注意：只能用英文、数字，不要中文、空格、@ # 这类符号。
+echo        装到中文或带空格的目录里，后面装依赖经常报奇怪的错。
+echo        也别选 C:\ 根目录或 Program Files，那需要管理员权限。
+echo.
+set "DIRSEL="
+set /p "DIRSEL=输入 1 / 2 后回车（直接回车 = 1）："
+if not defined DIRSEL goto :pt_done
+set "DIRSEL=%DIRSEL: =%"
+if not "%DIRSEL%"=="2" goto :pt_done
+
+set /a DTRIES=0
+:pt_ask
+set "CUST="
+set /p "CUST=把安装目录粘进来（例如 D:\Python312）后回车（直接回车 = 用默认）："
+if not defined CUST goto :pt_done
+set "CUST=%CUST:"=%"
+set "PP=%CUST%"
+if "%PP:~-1%"=="\" set "PP=%PP:~0,-1%"
+rem 用 PowerShell 校验：不是绝对路径/含中文/含空格 分别给不同退出码
+"%PS%" -NoProfile -Command "if($env:PP.Length -lt 3 -or $env:PP[1] -ne ':'){exit 1}; if($env:PP -match '[^\x20-\x7E]'){exit 2}; if($env:PP -match ' '){exit 3}; exit 0"
+if errorlevel 3 (
+    echo   [不行] 路径里有空格。空格虽然有时能装，但 pip 和虚拟环境经常出怪问题，换一个。
+    goto :pt_retry
+)
+if errorlevel 2 (
+    echo   [不行] 路径里有中文或特殊字符。Python 装在中文目录下，装依赖时容易报错，换成纯英文的。
+    goto :pt_retry
+)
+if errorlevel 1 (
+    echo   [不行] 这是相对路径。要写成带盘符的完整路径，比如 D:\Python312
+    goto :pt_retry
+)
+rem 试着建一下目录：建不出来说明没权限或者盘不存在
+if not exist "%PP%\" mkdir "%PP%" >nul 2>&1
+if not exist "%PP%\" (
+    echo   [不行] 这个目录建不出来：可能盘不存在，或者需要管理员权限。
+    echo          换一个（比如 D:\Python312），或者直接回车用默认位置。
+    goto :pt_retry
+)
+set "TARGETDIR=%PP%"
+goto :pt_done
+
+:pt_retry
+set /a DTRIES+=1
+if %DTRIES% GEQ 3 (
+    echo   试了 3 次都不合适，那就用默认位置，稳一点。
+    goto :pt_done
+)
+goto :pt_ask
+
+:pt_done
+echo.
+echo 将安装到：%TARGETDIR%
+set "PP="
+set "CUST="
+set "DIRSEL="
 goto :eof
