@@ -12,7 +12,9 @@
 - Python **3.9 ~ 3.12**（3.13 和 3.14 都装不上：`rapidocr-onnxruntime` 最新版 1.4.4 的上限是 `<3.13`）
 - 手机开「USB 调试」，数据线能传数据
 
-`安装.bat` 会自己挑版本：先试 `py -3.12/3.11/3.10/3.9`，再试 PATH 里的 `python`，再扫官方安装目录和 `uv` 管理的解释器，逐个做版本闸门，**只认 3.9~3.12**。全都找不到才会报错，并打印你机器上那个 python 到底几版。
+`安装.bat` 会自己挑版本：先试 `py -3.12/3.11/3.10/3.9`，再试 PATH 里的 `python`，再扫官方安装目录和 `uv` 管理的解释器，逐个做版本闸门，**只认 3.9~3.12**。
+
+**完全没装 Python 也行**：找不到时它会问你要不要用 winget 装官方 3.12（用户级安装、约 25MB、不需要管理员、不碰系统 PATH），你说装它装完自己接着往下走；不想装就直接回车跳过，它会把手动安装的方法打出来。
 
 已经装了 3.12 但没进 PATH？直接指给它：
 
@@ -100,6 +102,8 @@ set QISHUI_PYTHON=D:\Python312\python.exe
 | 现象 | 处理 |
 |---|---|
 | 安装报 `No matching distribution found for rapidocr-onnxruntime` | Python 太新（3.13/3.14）。装 Python 3.12，或用 `set QISHUI_PYTHON=<3.12的python.exe路径>` 后重跑 `安装.bat`；旧的 `.venv` 会被自动删掉重建 |
+| 电脑上压根没有 Python | 直接跑 `安装.bat`，它会问你要不要用 winget 装官方 3.12；机器上连 winget 都没有（极少见）就手动装 python.org 的 3.12，记得勾 Add to PATH |
+| winget 装完还是提示找不到 | 装到了别的路径：`dir /s /b %LOCALAPPDATA%\Programs\Python\python.exe`，拿到路径后 `set QISHUI_PYTHON=<该路径>` 再跑一次 |
 | 刷「截图失败」 | 线只供电或没授权；换线、点允许，`adb kill-server` 后重插 |
 | 能认字但点不动 | 少数 HyperOS 机型锁了模拟点击，开发者选项开「USB 调试（安全设置）」；ColorOS 15 没有这个开关，别找 |
 | 一直「未找到」 | 不在领时长页，或广告还在播 |
