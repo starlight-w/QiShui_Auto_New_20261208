@@ -25,6 +25,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 OK, WARN, BAD = "✅", "⚠️", "❌"
 problems = []
+ADB_PATH = ""      # 自检开始时定位到的 adb，退出时用它关服务
+KEEP_ADB = False   # --keep-adb：自检完不动 adb 后台服务
 
 
 def say(flag, title, detail=""):
@@ -60,9 +62,13 @@ def run_bytes(cmd, timeout=40):
 
 
 def main():
+    global ADB_PATH, KEEP_ADB
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", default="")
+    ap.add_argument("--keep-adb", action="store_true",
+                    help="自检完保留 adb 后台服务（默认关掉，别让它占内存）")
     args = ap.parse_args()
+    KEEP_ADB = bool(args.keep_adb)
 
     print("=" * 60)
     print("  汽水音乐自动看广告  环境自检")
@@ -89,6 +95,7 @@ def main():
 
     # 3. adb
     adb = find_adb()
+    ADB_PATH = adb
     if not adb:
         say(BAD, "adb", "没找到，运行 安装.bat 或把 platform-tools 放进项目目录")
         print()
@@ -256,5 +263,19 @@ def main():
     return 0
 
 
+def adb_kill_server():
+    """自检会把 adb 后台服务拉起来，这里收个尾，别让 adb.exe 一直占内存。"""
+    if not ADB_PATH or KEEP_ADB:
+        return
+    try:
+        subprocess.run([ADB_PATH, "kill-server"], capture_output=True, timeout=15)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        _code = main()
+    finally:
+        adb_kill_server()
+    sys.exit(_code)

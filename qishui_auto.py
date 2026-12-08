@@ -143,6 +143,8 @@ def find_adb():
 ADB = find_adb()
 SERIAL = ""          # 多设备时用 --serial 指定
 DRY_RUN = False      # 只认字不点击，换手机调试用
+KEEP_ADB = False     # --keep-adb：退出时不动 adb 后台服务
+_adb_killed = False  # 收尾只关一次，重复调用直接返回
 ocr_engine = None
 click_seq = 0
 dark_hits = 0    # 连续暗帧计数，用来区分“真熄屏”和“偶尔一帧黑”
@@ -187,6 +189,23 @@ def adb(args, text=False):
     except (FileNotFoundError, subprocess.TimeoutExpired) as e:
         log(f"⚠️ adb 调用失败: {e}")
         return None
+
+
+def adb_kill_server():
+    """退出时把 adb 后台服务也关掉，别让 adb.exe 留在内存里吃资源。
+
+    说明：adb 服务是全局的。如果你同一时刻还在用 Android Studio、手机助手、
+    投屏软件连着同一台手机，关掉会连带影响它们；不过它们下次一调用就会自动
+    把服务再拉起来，不影响正常使用。真需要保留就加 --keep-adb。
+    """
+    global _adb_killed
+    if _adb_killed or KEEP_ADB or not ADB:
+        return
+    _adb_killed = True
+    try:
+        subprocess.run([ADB, "kill-server"], capture_output=True, timeout=15)
+    except Exception:
+        pass
 
 
 def list_devices():
@@ -539,6 +558,11 @@ def install_volume_guard(state):
             pass
         try:
             dnd_restore()
+        except Exception:
+            pass
+        # 手机设置还原完再把 adb 服务关掉：顺序反了的话最后的还原命令就发不出去了
+        try:
+            adb_kill_server()
         except Exception:
             pass
 
@@ -1305,11 +1329,17 @@ def main():
                     help="不自动打开勿扰模式")
     ap.add_argument("--restore", "--restore-volume", dest="restore", action="store_true",
                     help="只把上次没还原的音量/常亮设置还原回去，不跑脚本")
+    ap.add_argument("--keep-adb", action="store_true",
+                    help="退出时保留 adb 后台服务（默认会关掉，别让它一直占内存）")
     args = ap.parse_args()
+
+    global KEEP_ADB
+    KEEP_ADB = bool(args.keep_adb)
 
     if args.serial_list:
         for s, st in list_devices():
             print(f"{s}\t{st}")
+        adb_kill_server()
         return 0
 
     DRY_RUN = args.dry_run
@@ -1317,6 +1347,7 @@ def main():
 
     if args.restore:
         if not pick_device(args.serial):
+            adb_kill_server()
             return 1
         if state_load():
             recover_state()
@@ -1326,6 +1357,7 @@ def main():
             stay_v = (stay.stdout or "").strip() if stay else "?"
             log(f"没有残留记录。当前媒体音量 {got[0] if got else '?'}，"
                 f"插电保持唤醒 {stay_v}（0 = 关闭），勿扰 zen_mode={zen_get()}（0 = 关闭）")
+        adb_kill_server()
         return 0
 
     log("🚀 汽水音乐自动看广告脚本（OCR 版）")
@@ -1394,12 +1426,18 @@ def main():
             dnd_restore()
         except Exception:
             pass
+        # 最后一步：把 adb 后台服务关掉，别留个 adb.exe 在内存里
+        try:
+            adb_kill_server()
+        except Exception:
+            pass
 
         mins = (time.time() - started_at) / 60.0
         log("")
         log("─" * 60)
         log(f"  收工：跑了 {mins:.1f} 分钟，累计点击 {click_seq} 次")
         log("  已还原：媒体音量 / 插电保持唤醒 / 勿扰模式")
+        log("  adb 后台服务已关闭（想保留就加 --keep-adb）" if not KEEP_ADB else "  adb 后台服务按 --keep-adb 保留着")
         log("  手机现在是原样，不用管了，可以直接拔线。")
         log(f"  日志：{LOG_PATH}")
         log(f"  调试图：{DEBUG_DIR}（只留最近 {DEBUG_KEEP} 张）")
@@ -1616,4 +1654,9 @@ def run_loop(args):
 
 
 if __name__ == "__main__":
-    sys.exit(main() or 0)
+    # 任何退出路径（跑完 / 报错 / Ctrl+C / 关窗口）都兜一层：别把 adb 服务留在后台
+    try:
+        _code = main() or 0
+    finally:
+        adb_kill_server()
+    sys.exit(_code)

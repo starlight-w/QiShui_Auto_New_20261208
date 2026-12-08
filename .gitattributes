@@ -1,5 +1,6 @@
 * text=auto
-*.bat text eol=crlf
+# .bat 用 GBK 保存（Windows cmd 中文环境下最稳），按二进制处理，避免 git 改动换行符
+*.bat -text
 *.py text eol=lf
 *.md text eol=lf
 *.txt text eol=lf

@@ -1,6 +1,6 @@
 @echo off
-chcp 65001 >nul <nul
-title æ±½æ°´éŸ³ä¹è‡ªåŠ¨çœ‹å¹¿å‘Š - è‡ªæ£€
+chcp 936 >nul <nul
+title ÆûË®ÒôÀÖ×Ô¶¯¿´¹ã¸æ - ×Ô¼ì
 cd /d "%~dp0"
 
 set "PATH=%~dp0platform-tools;%PATH%"

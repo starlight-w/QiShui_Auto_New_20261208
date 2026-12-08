@@ -1,25 +1,25 @@
 @echo off
-chcp 65001 >nul <nul
-title æ±½æ°´éŸ³ä¹è‡ªåŠ¨çœ‹å¹¿å‘Š
+chcp 936 >nul <nul
+title ÆûË®ÒôÀÖ×Ô¶¯¿´¹ã¸æ
 cd /d "%~dp0"
 
 set "PATH=%~dp0platform-tools;%PATH%"
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [æç¤º] è¿˜æ²¡è£…çŽ¯å¢ƒï¼Œå…ˆåŒå‡»è¿è¡Œ å®‰è£….bat
+    echo [ÌáÊ¾] »¹Ã»×°»·¾³£¬ÏÈË«»÷ÔËÐÐ °²×°.bat
     echo.
     pause
     exit /b 1
 )
 
 echo ==========================================
-echo   æ±½æ°´éŸ³ä¹è‡ªåŠ¨çœ‹å¹¿å‘Š
-echo   åœæ­¢ï¼šåœ¨æœ¬çª—å£æŒ‰ Ctrl+C
+echo   ÆûË®ÒôÀÖ×Ô¶¯¿´¹ã¸æ
+echo   Í£Ö¹£ºÔÚ±¾´°¿Ú°´ Ctrl+C
 echo ==========================================
 echo.
 
 "%~dp0.venv\Scripts\python.exe" qishui_auto.py %*
 
 echo.
-echo å·²é€€å‡ºã€‚
+echo ÒÑÍË³ö¡£
 pause
