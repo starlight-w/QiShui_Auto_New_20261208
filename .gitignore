@@ -1,0 +1,20 @@
+# 运行产物
+debug_clicks/
+qishui_auto.log
+qishui_auto.log.1
+.volume_state.json
+
+# 环境
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# adb（体积大，由 安装.bat 自动下载）
+platform-tools/
+pt.zip
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
