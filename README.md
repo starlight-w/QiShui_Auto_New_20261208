@@ -9,8 +9,17 @@
 ## 环境
 
 - Windows（`安装.bat` / `启动.bat` 为 Windows 编写；Linux/macOS 装好依赖可直接 `python qishui_auto.py`）
-- Python 3.9 ~ 3.12（3.13+ 轮子还不齐）
+- Python **3.9 ~ 3.12**（3.13 和 3.14 都装不上：`rapidocr-onnxruntime` 最新版 1.4.4 的上限是 `<3.13`）
 - 手机开「USB 调试」，数据线能传数据
+
+`安装.bat` 会自己挑版本：先试 `py -3.12/3.11/3.10/3.9`，再试 PATH 里的 `python`，再扫官方安装目录和 `uv` 管理的解释器，逐个做版本闸门，**只认 3.9~3.12**。全都找不到才会报错，并打印你机器上那个 python 到底几版。
+
+已经装了 3.12 但没进 PATH？直接指给它：
+
+```
+set QISHUI_PYTHON=D:\Python312\python.exe
+安装.bat
+```
 
 ## 快速开始
 
@@ -42,6 +51,7 @@
 - **熄屏**：先问 `dumpsys power` 的 `mWakefulness`，确认真熄了才唤醒，不会一帧黑屏就把当前页面划走。
 - **锁屏**：有密码/图案锁的手机，adb 解不了也不该绕过。脚本只试一次上滑，确认无效后就不再滑（免得反复把密码框调出来），只每 60 秒提示一次「请手动解锁」，你解完它自动接着跑，绝不在密码框上乱点。
 - **自愈**：App 被切走或崩了，长时间没命中时自动拉回前台（最多 3 次，`--no-launch` 可关）。
+- **安装**：`安装.bat` 原来只看 `py -3.12` 和 PATH 的 `python`，PATH 里若是 3.13/3.14（uv 装的、Store 版都常见）就直接爆炸。现在扫五个来源、逐个版本闸门，`.venv` 版本不对会自动删掉重建。
 - **工程化**：`doctor.py` 自检环境；截图 `exec-out` 失败退「存手机再取回」；`input tap` 不被认时退 `input touchscreen tap`；多设备自动选或 `--serial` 指定；日志 2MB 轮转、调试图留 20 张。
 
 ## 会改手机上的三个设置（都会还原）
@@ -83,6 +93,7 @@
 
 | 现象 | 处理 |
 |---|---|
+| 安装报 `No matching distribution found for rapidocr-onnxruntime` | Python 太新（3.13/3.14）。装 Python 3.12，或用 `set QISHUI_PYTHON=<3.12的python.exe路径>` 后重跑 `安装.bat`；旧的 `.venv` 会被自动删掉重建 |
 | 刷「截图失败」 | 线只供电或没授权；换线、点允许，`adb kill-server` 后重插 |
 | 能认字但点不动 | 少数 HyperOS 机型锁了模拟点击，开发者选项开「USB 调试（安全设置）」；ColorOS 15 没有这个开关，别找 |
 | 一直「未找到」 | 不在领时长页，或广告还在播 |
