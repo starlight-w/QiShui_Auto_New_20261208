@@ -61,6 +61,9 @@ PUNCT_BAN = ["，", ",", "。", "！", "!", "？", "?", "：", ":", "；", ";", 
 # 含这些词的是标题/说明文案，点了不会有反应
 WORD_BAN = ["完成", "福利", "条件", "要求", "说明", "提示", "规则", "任务", "活动", "倒计时"]
 
+# 纯挡路的弹窗按钮（"悬浮窗播放"之类）。只在卡住时点，正常流程不碰它们。
+DISMISS_TEXTS = ["暂不使用", "暂不", "以后再说", "我知道了"]
+
 # 关闭符号（广告播完右上角那颗 ×）
 CLOSE_TOKENS = {"×", "✕", "✖", "✗", "╳", "X", "x"}
 # 关闭符号的兜底搜索区域（找不到「领取成功」时用）
@@ -87,6 +90,10 @@ LOG_MAX_MB = 2
 MUTE_ADS = True
 # 媒体音量流（STREAM_MUSIC）
 STREAM_MUSIC = 3
+# 开跑时打开「插电时保持屏幕常亮」，从根上避免中途熄屏锁屏；退出还原
+KEEP_AWAKE = True
+# 开跑时打开勿扰模式，避免通知横幅弹出来挡住广告、把点击带到别处；退出还原
+DND_ON_RUN = True
 
 # 熄屏判定：整张图平均亮度低于这个值就当黑屏
 DARK_MEAN = 6.0
@@ -98,14 +105,19 @@ BACK_LIMIT_TOTAL = 5
 BACK_INTERVAL = 180
 # 多久没有命中任何目标才考虑按返回（轮数）
 IDLE_ROUNDS_BEFORE_BACK = 60
+# App 被切到后台/崩了时，自动把它拉回前台（最多几次）
+AUTO_LAUNCH = True
+LAUNCH_MAX = 3
+# 汽水音乐包名
+PKG = "com.luna.music"
 # ===========================================
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEBUG_DIR = os.path.join(SCRIPT_DIR, "debug_clicks")
 LOG_PATH = os.path.join(SCRIPT_DIR, "qishui_auto.log")
-# 开跑前的音量记在这里。脚本被强杀（关窗口、任务管理器、断电）时 finally 跑不到，
-# 下次启动靠这个文件把音量补还原，不会让手机一直静着。
-VOL_STATE_PATH = os.path.join(SCRIPT_DIR, ".volume_state.json")
+# 开跑前改过的音量、常亮设置记在这里。脚本被强杀（关窗口、任务管理器、断电）时 finally 跑不到，
+# 下次启动靠这个文件补还原，不会让手机一直静着或一直亮着。
+STATE_PATH = os.path.join(SCRIPT_DIR, ".run_state.json")
 
 
 # ---------------- 基础设施 ----------------
@@ -125,14 +137,25 @@ DRY_RUN = False      # 只认字不点击，换手机调试用
 ocr_engine = None
 click_seq = 0
 dark_hits = 0    # 连续暗帧计数，用来区分“真熄屏”和“偶尔一帧黑”
+unlock_warned_at = 0.0   # 锁屏解不开的提示限流，别一秒刷一遍
+unlock_retry_after = 0.0 # 解锁失败后的冷却时间戳，避免在密码框上反复滑
+unlock_swipe_stopped = False  # 上滑确认无效过一次后，本次运行不再滑（密码锁机器滑了也没用）
+app_launch_count = 0     # 自动拉起 App 的次数
+stay_on_prev = None      # 「插电保持唤醒」的原值，退出还原用
+zen_prev = None          # 「勿扰」的原值，退出还原用
 
 
 def log(msg=""):
     """同时打到控制台和日志文件，挂机出问题能回溯。"""
+    # 控制台被关闭/管道断掉时 print 会抛异常，这里必须吞掉：
+    # 否则异常会从收尾函数里窜出去，跳过“把设置还原干净”的收尾动作。
     try:
         print(msg)
     except Exception:
-        print(str(msg).encode("utf-8", "replace").decode("utf-8", "replace"))
+        try:
+            sys.__stdout__.write(str(msg).encode("utf-8", "replace").decode("utf-8") + "\n")
+        except Exception:
+            pass
     if not LOG_PATH:
         return
     try:
@@ -329,52 +352,70 @@ def volume_set(value):
     return False
 
 
-def volume_state_save(state):
-    """把开跑前的音量落到文件，给“被强杀”这种情况留条后路。"""
-    if not state:
-        return
+def state_load():
+    """读回上次没收拾干净的现场（音量 / 常亮设置）。"""
     try:
-        with open(VOL_STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(state, f)
-    except OSError:
-        pass
-
-
-def volume_state_load():
-    try:
-        with open(VOL_STATE_PATH, "r", encoding="utf-8") as f:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
             st = json.load(f)
-        if isinstance(st, dict) and "level" in st:
-            return st
+        return st if isinstance(st, dict) else {}
     except (OSError, ValueError):
-        pass
-    return None
+        return {}
 
 
-def volume_state_clear():
+def state_update(**kv):
+    st = state_load()
+    st.update(kv)
     try:
-        if os.path.exists(VOL_STATE_PATH):
-            os.remove(VOL_STATE_PATH)
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(st, f)
     except OSError:
         pass
 
 
-def recover_volume():
+def state_drop(*keys):
+    """还原完就把对应记录删掉；全空了连文件一起删。"""
+    st = state_load()
+    for k in keys:
+        st.pop(k, None)
+    try:
+        if st:
+            with open(STATE_PATH, "w", encoding="utf-8") as f:
+                json.dump(st, f)
+        elif os.path.exists(STATE_PATH):
+            os.remove(STATE_PATH)
+    except OSError:
+        pass
+
+
+def recover_state():
     """
-    启动时先补上次没还原的音量。
+    启动时先补上次没还原的东西。
 
     脚本被关窗口、任务管理器结束、断电时 finally 跑不到，
-    手机就会一直静着。有残留状态就说明上次没收拾干净，这里补上。
+    手机就会一直静着、或者一直亮着。有残留记录就说明上次没收拾干净，这里补上。
     """
-    st = volume_state_load()
+    st = state_load()
     if not st:
         return
-    got = volume_get()
-    if got is None:
-        volume_state_clear()
-        return
-    log(f"🔊 发现上次没还原的音量记录（原音量 {st.get('level')}，当前 {got[0]}），先补还原")
-    unmute_ads(st)
+
+    if "stay_on" in st:
+        prev = st["stay_on"]
+        log(f"🔆 发现上次没还原的常亮设置（原值 {prev}），先补还原")
+        adb(["shell", "settings", "put", "global", "stay_on_while_plugged_in", str(prev)])
+        state_drop("stay_on")
+
+    if "zen" in st:
+        log("🔕 发现上次没还原的勿扰设置，先补还原（关掉勿扰）")
+        adb(["shell", "cmd", "notification", "set_dnd", "off"])
+        state_drop("zen")
+
+    if "level" in st:
+        got = volume_get()
+        if got is None:
+            state_drop("level", "flag")
+        else:
+            log(f"🔊 发现上次没还原的音量记录（原音量 {st.get('level')}，当前 {got[0]}），先补还原")
+            unmute_ads({"level": st.get("level"), "flag": st.get("flag", False)})
 
 
 def mute_ads():
@@ -396,12 +437,12 @@ def mute_ads():
     if volume_set(0):
         log(f"🔇 已静音：媒体音量 {cur} -> 0")
         state = {"level": cur, "flag": False}
-        volume_state_save(state)
+        state_update(level=cur, flag=False)
         return state
 
     # 系统不接受直接设值，改用按键：164 是静音键，25 是减音量
     log(f"🔇 静音（按键方式）：原音量 {cur}")
-    volume_state_save({"level": cur, "flag": False})
+    state_update(level=cur, flag=False)
     adb(["shell", "input", "keyevent", "164"])
     time.sleep(0.5)
     got = volume_get()
@@ -409,7 +450,7 @@ def mute_ads():
         # 档位没动，说明是置了静音标志
         log(f"🔇 已静音（静音标志方式），档位仍是 {cur}")
         state = {"level": cur, "flag": True}
-        volume_state_save(state)
+        state_update(level=cur, flag=True)
         return state
 
     for _ in range(24):
@@ -442,11 +483,11 @@ def unmute_ads(state):
     if got is None or got[0] == saved:
         if state.get("flag"):
             log(f"🔊 已解除静音（音量 {saved}）")
-        volume_state_clear()
+        state_drop("level", "flag")
         return
     if volume_set(saved):
         log(f"🔊 音量已还原到 {saved}")
-        volume_state_clear()
+        state_drop("level", "flag")
         return
 
     best = got[0]
@@ -463,7 +504,7 @@ def unmute_ads(state):
         adb(["shell", "input", "keyevent", key])
         time.sleep(0.35)
     log(f"🔊 音量已还原（当前 {best}，原本 {saved}）")
-    volume_state_clear()
+    state_drop("level", "flag")
 
 
 def install_volume_guard(state):
@@ -481,6 +522,14 @@ def install_volume_guard(state):
         done["v"] = True
         try:
             unmute_ads(state)
+        except Exception:
+            pass
+        try:
+            stay_awake_restore()
+        except Exception:
+            pass
+        try:
+            dnd_restore()
         except Exception:
             pass
 
@@ -704,6 +753,25 @@ def in_close_roi(cx, cy, sw, sh):
     )
 
 
+def try_dismiss(items):
+    """
+    卡在挡路弹窗上时，点掉「暂不使用 / 以后再说 / 我知道了」。
+
+    为什么需要：实测直播间弹了个"悬浮窗播放"弹窗，返回键被弹窗吃掉，
+    什么都不点的话脚本会一直空转（而且看起来像"点了没反应"）。
+    """
+    for text, score, cx, cy, bounds in items:
+        t = normalize_text(text)
+        if not t or len(t) > 8:
+            continue
+        for w in DISMISS_TEXTS:
+            if w in t:
+                log(f"· 弹窗挡路，点「{text}」")
+                tap(cx, cy)
+                return True
+    return False
+
+
 def find_and_click(screen, items, blocked):
     """找到该点的位置就点，返回 (目标名, 落点)；没点返回 (None, None)。"""
     sh, sw = screen.shape[:2]
@@ -762,7 +830,21 @@ def find_and_click(screen, items, blocked):
         x0, y0, x1, y1 = bounds
         y = int(round((y0 + y1) / 2.0))
 
-        # 实测：胶囊末端那颗 × 的可点区域紧贴文字右边，偏移大约 2% 屏宽。
+        # 情况 A：OCR 把「领取成功×」整串认成一格，那颗 × 就在文字框的最右端。
+        # 这时再往右加 2% 就点过头了（实测从 1154 漂到 1213，点空）。
+        # 直接点“最后一个字符的中心”，位置由识别框自己决定，换机型也不用改比例。
+        tail = text.strip()[-1:] if text.strip() else ""
+        if tail in CLOSE_TOKENS:
+            ch_w = max(1.0, (x1 - x0)) / max(1, len(text.strip()))
+            x = int(min(sw - 2, max(2, x1 - ch_w * 0.5)))
+            if ("领取成功", x, y) not in blocked:
+                log(f"  · 「{text}」的 × 在框末端，点最后一个字符中心 ({x}, {y})")
+                log_click(screen, "领取成功", text, score, x, y, [(score, cx, cy, text)])
+                tap(x, y)
+                return "领取成功", ("领取成功", x, y)
+
+        # 情况 B：只认出了「领取成功」四个字，× 在框右侧外面。
+        # 实测胶囊末端那颗 × 的可点区域紧贴文字右边，偏移大约 2% 屏宽。
         # 偏移大了会落到图标外面（点了没反应），小了会点到文字上。
         # 所以按候选表依次试，当前这个点被拉黑了就换下一个；成功过的偏移会被记住。
         order = [CLOSE_OFFSET_IDX] + [i for i in range(len(CLOSE_OFFSETS))
@@ -826,8 +908,107 @@ def screen_awake():
     return m.group(1).lower() == "awake"
 
 
+def keyguard_showing():
+    """锁屏是不是还在。读不到就返回 None（当成“不知道”，不硬解）。"""
+    r = adb(["shell", "dumpsys", "window"], text=True)
+    if r is None or r.returncode != 0 or not r.stdout:
+        return None
+    txt = r.stdout
+    locked = ("isKeyguardShowing=true" in txt
+              or "mDreamingLockscreen=true" in txt
+              or "mKeyguardShowing=true" in txt)   # 部分 ROM 是这个名字
+    unlocked = ("isKeyguardShowing=false" in txt
+                or "mDreamingLockscreen=false" in txt
+                or "mKeyguardShowing=false" in txt)
+    if locked:
+        # 广告 Activity 盖在锁屏上面时（occluded），画面本来就能用，不用去解
+        if "mKeyguardOccluded=true" in txt:
+            return False
+        return True
+    if unlocked:
+        return False
+    return None
+
+
+def wait_unlocked(timeout=4.0):
+    """
+    上滑之后等一会儿再判锁屏。
+
+    解锁有动画，1.6 秒就看一眼容易判「还没解开」——实测两个手势其实都滑开了，
+    但因为窗口状态没刷新，脚本误报“解不开”。
+
+    注意：只有明确读到“没锁屏”才算成功。读到 None（读不到状态）不能算解开，
+    否则会在密码框上一直当成已解锁往下走。
+    """
+    end = time.time() + timeout
+    while time.time() < end:
+        if keyguard_showing() is False:
+            return True
+        time.sleep(0.8)
+    return keyguard_showing() is False
+
+
+def wake_and_unlock(img):
+    """
+    唤醒 + 上滑解锁。返回 True 表示这一帧应该能用了。
+
+    上滑只能过“滑动解锁”。要是机主设了密码/图案/指纹，滑完会停在密码框，
+    adb 没有权限替你输（也不该绕过）。所以：
+      · 只滑一次，而且滑过确认无效后，本次运行就不再滑（免得反复把密码框调出来）；
+      · 之后只每 60 秒提示一次“请手动解锁”，等你自己解，解完自动接着跑；
+      · 绝对不在密码框上乱点乱按——那只会把密码输错并锁更久。
+    """
+    global unlock_warned_at, unlock_retry_after, unlock_swipe_stopped
+
+    h, w = img.shape[:2]
+
+    # 已经确认滑不开（密码锁）：只补唤醒键把屏幕点亮，方便你过来解，
+    # 不再滑屏、也不再每 7 秒刷一遍日志。
+    if unlock_swipe_stopped:
+        adb(["shell", "input", "keyevent", "224"])
+        time.sleep(1.2)
+        if keyguard_showing() is False:
+            unlock_swipe_stopped = False
+            log("✅ 锁屏已解开，继续")
+            return True
+        now = time.time()
+        if now - unlock_warned_at > 60:
+            unlock_warned_at = now
+            log("🔒 还等着你手动解锁（这台手机有密码锁，adb 解不了）")
+        return False
+
+    log("💡 屏幕已熄，发唤醒键")
+    adb(["shell", "input", "keyevent", "224"])   # KEYCODE_WAKEUP
+    time.sleep(1.0)
+
+    if keyguard_showing() is False:
+        return True   # 没有锁屏，唤醒就够
+
+    # 设了密码的机器，上滑只会把密码框拉出来，滑了也解不开，直接不再滑
+    if not unlock_swipe_stopped:
+        # 两套上滑手势：常规的一记，再加一记更长更快的。
+        # 实测锁屏上压着音乐小组件时，第一套偶尔滑不动。
+        for y1, y2, dur in ((0.80, 0.35, 200), (0.90, 0.15, 120)):
+            adb(["shell", "input", "swipe",
+                 str(int(w * 0.5)), str(int(h * y1)),
+                 str(int(w * 0.5)), str(int(h * y2)), str(dur)])
+            if wait_unlocked():
+                log("✅ 锁屏已解开，继续")
+                return True
+        unlock_swipe_stopped = True
+        unlock_retry_after = time.time() + 60
+
+    now = time.time()
+    if now - unlock_warned_at > 60:
+        unlock_warned_at = now
+        log("🔒 这台手机有密码/图案/指纹锁，adb 解不了，也不该绕过。")
+        log("   👉 请手动解锁一次，脚本会自己接着跑。")
+        log("   👉 想全程不用管：插着线跑，并让「插电保持唤醒」生效（脚本会自动打开）。")
+    return False
+
+
 def ensure_screen_on(img):
-    """画面偏暗时先问系统电源状态，确认真熄屏了才发唤醒键。True 表示这一帧可用。"""
+    """画面偏暗时先问系统电源状态；确认真熄屏才唤醒+解锁。True 表示这一帧可用。"""
     global dark_hits
     if img is None:
         return False
@@ -837,25 +1018,171 @@ def ensure_screen_on(img):
 
     awake = screen_awake()
     if awake is True:
-        log("· 这帧偏暗但系统说屏幕亮着（转场/动画），跳过，不乱滑")
+        # 亮着但画面全黑：可能是转场、也可能“系统说醒着、屏其实被关了”（口袋模式/防误触）。
+        # 锁屏就直接走唤醒+解锁；没锁只补一记唤醒键，绝不滑屏。
+        locked = keyguard_showing()
+        if locked:
+            if not wake_and_unlock(img):
+                time.sleep(3)   # 锁着解不开，别一秒一帧地空转
+            return False
+        log("· 这帧偏暗但系统说屏幕亮着（转场/被遮挡），补一记唤醒键，不滑屏")
+        adb(["shell", "input", "keyevent", "224"])
+        time.sleep(1.2)
         return False
 
     dark_hits += 1
     if awake is None and dark_hits < 2:
         log("· 读到暗帧，再确认一帧")
+        time.sleep(0.5)
         return False
 
     dark_hits = 0
-    h, w = img.shape[:2]
-    log("💡 屏幕已熄，发唤醒键")
-    adb(["shell", "input", "keyevent", "224"])   # KEYCODE_WAKEUP
-    time.sleep(1.0)
-    # 上滑解锁，坐标按实际分辨率算，换机型不会滑到屏幕外面
-    adb(["shell", "input", "swipe",
-         str(int(w * 0.5)), str(int(h * 0.80)),
-         str(int(w * 0.5)), str(int(h * 0.35)), "200"])
-    time.sleep(1.5)
+    if not wake_and_unlock(img):
+        time.sleep(5)   # 密码锁解不开，别一秒一次地刷日志、更别乱点密码框
     return False
+
+
+def is_charging():
+    """手机是不是在充电（USB/AC 都算）。读不到返回 None。"""
+    r = adb(["shell", "dumpsys", "battery"], text=True)
+    if r is None or not r.stdout:
+        return None
+    txt = r.stdout
+    if re.search(r"(USB|AC|Wireless) powered:\s*true", txt):
+        return True
+    if re.search(r"(USB|AC|Wireless) powered:\s*false", txt):
+        return False
+    return None
+
+
+def current_focus():
+    """当前前台包名，用来判断脚本盯着的 App 还在不在前台。"""
+    r = adb(["shell", "dumpsys", "window"], text=True)
+    if r is None or not r.stdout:
+        return None
+    m = re.search(r"mCurrentFocus=.*?\s([\w.]+)/", r.stdout)
+    if m:
+        return m.group(1)
+    m = re.search(r"mFocusedApp=.*?\s([\w.]+)/", r.stdout)
+    return m.group(1) if m else None
+
+
+def launch_app():
+    """把汽水音乐拉回前台（App 被切走或崩掉时用）。"""
+    global app_launch_count
+    if app_launch_count >= LAUNCH_MAX:
+        return False
+    app_launch_count += 1
+    log(f"📱 前台不是汽水音乐，拉起 App（第 {app_launch_count}/{LAUNCH_MAX} 次）")
+    adb(["shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1"])
+    time.sleep(4)
+    return True
+
+
+def stay_awake_enable():
+    """
+    开跑时临时打开「插电时保持屏幕常亮」，跑完还原。
+
+    stay_on_while_plugged_in 是系统设置，只在插着线时生效（拔线就不管了），
+    所以就算万一没还原，也不会让你的手机以后一直亮着。
+    原值先写进状态文件：万一进程被强杀，下次启动或 --restore 也能补还原。
+    """
+    global stay_on_prev
+    r = adb(["shell", "settings", "get", "global", "stay_on_while_plugged_in"], text=True)
+    if r is None or r.returncode != 0:
+        log("⚠️ 读不到「插电保持唤醒」设置，跳过（不影响点击）")
+        return False
+    cur = (r.stdout or "").strip()
+    if not cur.isdigit():
+        cur = "0"
+    stay_on_prev = int(cur)
+    want = stay_on_prev | 2          # bit1 = USB 插电
+    if want == stay_on_prev:
+        log("🔆 「插电时保持唤醒」本来就是开的，不用改")
+        stay_on_prev = None
+        return True
+
+    state_update(stay_on=stay_on_prev)      # 先记账，再改设置
+    adb(["shell", "settings", "put", "global", "stay_on_while_plugged_in", str(want)])
+    time.sleep(0.3)
+    chk = adb(["shell", "settings", "get", "global", "stay_on_while_plugged_in"], text=True)
+    now = (chk.stdout or "").strip() if chk else ""
+    if now == str(want):
+        log(f"🔆 已临时打开「插电保持唤醒」（原值 {stay_on_prev}），退出会还原")
+    else:
+        log(f"⚠️ 这个 ROM 不接受修改常亮设置（读回 {now or '?'}），可能中途会熄屏")
+
+    # 这个设置只在插电时生效。没插线的话等于白开，得跟用户说清楚，
+    # 否则一趟挂机中途熄屏、遇上密码锁就再也起不来了。
+    if is_charging() is False:
+        log("⚠️ 手机现在没在充电，「插电保持唤醒」不会生效，中途熄屏就锁死了。")
+        log("   👉 建议插上充电线再跑。")
+    return True
+
+
+def stay_awake_restore():
+    global stay_on_prev
+    if stay_on_prev is None:
+        state_drop("stay_on")   # 没改过就只清掉可能残留的记录
+        return
+    try:
+        adb(["shell", "settings", "put", "global", "stay_on_while_plugged_in", str(stay_on_prev)])
+        log(f"🔆 已把「插电时保持唤醒」还原为 {stay_on_prev}")
+    finally:
+        stay_on_prev = None
+        state_drop("stay_on")
+
+
+def zen_get():
+    """读勿扰状态（0=关，1=仅重要，2=完全静音，3=仅闹钟）。读不到返回 None。"""
+    r = adb(["shell", "settings", "get", "global", "zen_mode"], text=True)
+    if r is None or not r.stdout:
+        return None
+    v = r.stdout.strip()
+    return int(v) if v.isdigit() else None
+
+
+def dnd_enable():
+    """
+    开跑时临时打开勿扰，跑完还原。
+
+    为什么需要：通知横幅会压在广告上面，一秒钟就把「领取成功」那颗 × 盖住，
+    脚本照着旧坐标点下去就是误触（可能点到通知、把广告 App 切走）。
+    勿扰一开，横幅不弹，屏幕就干净了。
+    """
+    global zen_prev
+    cur = zen_get()
+    if cur is None:
+        log("⚠️ 读不到勿扰状态，跳过（不影响点击）")
+        return False
+    if cur != 0:
+        log(f"🔕 勿扰本来就是开的（zen_mode={cur}），不动它")
+        zen_prev = None
+        return True
+
+    zen_prev = cur
+    state_update(zen=cur)      # 先记账，再改
+    adb(["shell", "cmd", "notification", "set_dnd", "on"])
+    time.sleep(1.0)
+    now = zen_get()
+    if now:
+        log("🔕 已临时打开勿扰（通知不会弹出来挡广告），退出会还原")
+    else:
+        log("⚠️ 这个 ROM 不接受 adb 改勿扰，建议手动开一下勿扰，否则通知会误触")
+    return True
+
+
+def dnd_restore():
+    global zen_prev
+    if zen_prev is None:
+        state_drop("zen")      # 没改过就只清残留记录
+        return
+    try:
+        adb(["shell", "cmd", "notification", "set_dnd", "off"])
+        log("🔕 已把勿扰还原（关闭）")
+    finally:
+        zen_prev = None
+        state_drop("zen")
 
 
 def main():
@@ -867,8 +1194,14 @@ def main():
     ap.add_argument("--minutes", type=float, default=0, help="跑多少分钟自动停，0=一直跑")
     ap.add_argument("--serial-list", action="store_true", help="只看设备列表")
     ap.add_argument("--no-mute", action="store_true", help="不静音，保留广告声音")
-    ap.add_argument("--restore-volume", action="store_true",
-                    help="只把上次没还原的音量还原回去，不跑脚本")
+    ap.add_argument("--no-keep-awake", action="store_true",
+                    help="不改「插电保持唤醒」这个系统设置")
+    ap.add_argument("--no-launch", action="store_true",
+                    help="App 被切到后台时不自动拉回前台")
+    ap.add_argument("--no-dnd", action="store_true",
+                    help="不自动打开勿扰模式")
+    ap.add_argument("--restore", "--restore-volume", dest="restore", action="store_true",
+                    help="只把上次没还原的音量/常亮设置还原回去，不跑脚本")
     args = ap.parse_args()
 
     if args.serial_list:
@@ -879,14 +1212,17 @@ def main():
     DRY_RUN = args.dry_run
     SERIAL = args.serial
 
-    if args.restore_volume:
+    if args.restore:
         if not pick_device(args.serial):
             return 1
-        if volume_state_load():
-            recover_volume()
+        if state_load():
+            recover_state()
         else:
             got = volume_get()
-            log(f"没有残留的音量记录，当前媒体音量 {got[0] if got else '?'}")
+            stay = adb(["shell", "settings", "get", "global", "stay_on_while_plugged_in"], text=True)
+            stay_v = (stay.stdout or "").strip() if stay else "?"
+            log(f"没有残留记录。当前媒体音量 {got[0] if got else '?'}，"
+                f"插电保持唤醒 {stay_v}（0 = 关闭），勿扰 zen_mode={zen_get()}（0 = 关闭）")
         return 0
 
     log("🚀 汽水音乐自动看广告脚本（OCR 版）")
@@ -904,23 +1240,44 @@ def main():
 
     prune_debug_dir()
 
-    # 上次要是被强杀了，这里先把音量补还原，再开始接管
-    recover_volume()
+    # 上次要是被强杀了，这里先把音量和常亮设置补还原，再开始接管
+    recover_state()
 
     saved_vol = None
     if MUTE_ADS and not args.no_mute:
         try:
             saved_vol = mute_ads()
-            install_volume_guard(saved_vol)
         except Exception as e:
             log(f"⚠️ 静音失败（不影响继续跑）: {e}")
+    # 不管静音有没有开，都要装上收尾钩子：常亮设置也得还原
+    install_volume_guard(saved_vol)
+
+    if KEEP_AWAKE and not args.no_keep_awake:
+        try:
+            stay_awake_enable()
+        except Exception as e:
+            log(f"⚠️ 打开常亮失败（不影响继续跑）: {e}")
+
+    if DND_ON_RUN and not args.no_dnd:
+        try:
+            dnd_enable()
+        except Exception as e:
+            log(f"⚠️ 打开勿扰失败（不影响继续跑）: {e}")
 
     try:
         return run_loop(args)
     finally:
-        # 不管怎么退出（跑完/报错/Ctrl+C），都把音量还回去
+        # 不管怎么退出（跑完/报错/Ctrl+C），都把音量还回去、把常亮和勿扰还原
         try:
             unmute_ads(saved_vol)
+        except Exception:
+            pass
+        try:
+            stay_awake_restore()
+        except Exception:
+            pass
+        try:
+            dnd_restore()
         except Exception:
             pass
 
@@ -937,6 +1294,7 @@ def run_loop(args):
     last_back_ts = 0.0
     back_count = 0
     last_pruned_seq = -1
+    last_kg_check = 0.0
     started = time.time()
 
     while True:
@@ -970,14 +1328,34 @@ def run_loop(args):
             items = run_ocr(screen)
             sig = screen_signature(items)
 
-            # 直播间：顶部同时出现「关注」和「直播」字样才认定，避免普通页面误判
+            # 直播间：顶部同时出现「关注」和「直播」字样才认定，避免普通页面误判。
+            # 但广告落地页也常有「进入直播」按钮，那种页面上有可点的目标，
+            # 必须先让目标优先（否则会守着「领取成功×」不点，一直去退直播间）。
             top_limit = h * 0.25
             top_texts = [normalize_text(t) for t, s, cx, cy, b in items if cy < top_limit]
             is_live = ("关注" in top_texts) and any("直播" in t for t in top_texts)
-            if is_live:
-                log("⚡ 检测到直播间（顶部有[关注]+[直播]），退出")
-                key_back()
-                time.sleep(1.5)
+            has_target = any(text_match(t, tg) for t, s, cx, cy, b in items for tg in TARGETS)
+            if is_live and not has_target:
+                # 先看有没有正式的退出按钮：直播间按返回会弹「为你精选以下直播 / 退出不看了」
+                exit_btn = None
+                for text, score, cx, cy, bounds in items:
+                    if "退出不看" in normalize_text(text):
+                        exit_btn = (cx, cy)
+                        break
+                if exit_btn:
+                    log("⚡ 直播间：点「退出不看了」直接退出")
+                    tap(exit_btn[0], exit_btn[1])
+                elif try_dismiss(items):
+                    pass   # 弹窗先关掉，返回键才有效
+                elif back_count < BACK_LIMIT_TOTAL and time.time() - last_back_ts > BACK_INTERVAL:
+                    back_count += 1
+                    last_back_ts = time.time()
+                    log(f"⚡ 检测到直播间，按一次返回（第 {back_count}/{BACK_LIMIT_TOTAL} 次）")
+                    key_back()
+                else:
+                    # 这个 App 里连按返回只会堆「坚持退出」，按不动就别按了
+                    log("· 直播间退不掉、返回次数也用完了，先等画面变化，不再硬按")
+                time.sleep(2)
                 pending = None
                 continue
 
@@ -1016,14 +1394,39 @@ def run_loop(args):
                     dead_fails.clear()
                 continue
 
+            # 卡在挡路弹窗上时顺手点掉；不常做，每 10 轮最多一次
+            if miss_count and miss_count % 10 == 0 and try_dismiss(items):
+                miss_count = 0
+                continue
+
             if ENABLE_RANDOM_SWIPE and random.random() < SWIPE_PROB:
                 x = w // 2
                 y1, y2 = int(h * 0.55), int(h * 0.40)
                 log(f"↕ 随机上滑 ({x},{y1}) -> ({x},{y2})")
                 adb(["shell", "input", "swipe", str(x), str(y1), str(x), str(y2), "350"])
 
+            # 没找到目标时顺手看一眼是不是锁屏（每 10 秒最多查一次，dumpsys 不算便宜）。
+            # 亮着的锁屏上本来就没有按钮，不处理只会空转 + 白按返回。
+            if time.time() - last_kg_check > 10:
+                last_kg_check = time.time()
+                if keyguard_showing():
+                    log("🔒 现在停在锁屏上，尝试唤醒/解锁")
+                    wake_and_unlock(screen)
+                    miss_count = 0
+                    continue
+
             time.sleep(POLL_INTERVAL)
             miss_count += 1
+
+            # 前台不是汽水音乐（被切走、崩了、误触进了别的 App）就把它拉回来。
+            # 只在长时间没命中时做，避免跟你抢手机。
+            if (AUTO_LAUNCH and not args.no_launch and miss_count
+                    and miss_count % 25 == 0 and app_launch_count < LAUNCH_MAX):
+                fg = current_focus()
+                if fg and PKG not in fg:
+                    launch_app()
+                    miss_count = 0
+                    continue
             # 返回键按时间限流：画面指纹一秒一变，按页限流是拦不住的，
             # 而在这个 App 里连按返回只会堆一串「坚持退出」弹窗。
             if miss_count >= IDLE_ROUNDS_BEFORE_BACK:

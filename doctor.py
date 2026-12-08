@@ -158,8 +158,37 @@ def main():
     awake = "mWakefulness=Awake" in power
     say(OK if awake else WARN, "屏幕状态", "亮屏" if awake else "熄屏（脚本会自动唤醒）")
 
-    # 6.5 媒体音量（脚本开跑会把它压到 0 静音，退出还原）
-    vol = (sh("shell", "cmd", "media_session", "volume", "--stream", "3", "--get").stdout or "")
+    # 6.1 锁屏：设了密码的话 adb 解不开，只能靠常亮避免
+    win = (sh("shell", "dumpsys", "window").stdout or "")
+    locked = ("isKeyguardShowing=true" in win) or ("mDreamingLockscreen=true" in win)
+    if locked and "mKeyguardOccluded=true" in win:
+        say(OK, "锁屏", "锁着，但当前画面盖在锁屏上面，能直接点")
+    elif locked:
+        say(WARN, "锁屏", "正停在锁屏；上滑只能过“滑动解锁”，设了密码/图案要你手动解一次")
+    else:
+        say(OK, "锁屏", "未锁定")
+
+    # 6.2 插电保持唤醒（脚本开跑会临时打开，退出还原）
+    stay = (sh("shell", "settings", "get", "global", "stay_on_while_plugged_in").stdout or "").strip()
+    if stay.isdigit():
+        say(OK, "插电保持唤醒", f"{stay}（0 = 关；脚本会临时打开 USB 位，退出还原）")
+    else:
+        say(WARN, "插电保持唤醒", "读不到，脚本会跳过这项，长跑可能中途熄屏")
+
+    # 6.5 勿扰（脚本开跑会打开，避免通知横幅挡住广告按钮，退出还原）
+    zen = (sh("shell", "settings", "get", "global", "zen_mode").stdout or "").strip()
+    if zen.isdigit():
+        say(OK, "勿扰模式", f"zen_mode={zen}（0 = 关；脚本会临时打开完全静音，退出还原）")
+    else:
+        say(WARN, "勿扰模式", "读不到，脚本会跳过这项，通知可能弹出来挡住按钮")
+
+    # 6.6 媒体音量（脚本开跑会把它压到 0 静音，退出还原）
+    vol = ""
+    for args_v in (("cmd", "media_session", "volume", "--stream", "3", "--get"),
+                   ("media", "volume", "--stream", "3", "--get")):
+        vol = (sh("shell", *args_v).stdout or "")
+        if "volume is" in vol:
+            break
     m = re.search(r"volume is (\d+) in range \[(\d+)\.\.(\d+)\]", vol)
     if m:
         cur, top = int(m.group(1)), int(m.group(3))

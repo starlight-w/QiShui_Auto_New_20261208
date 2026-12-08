@@ -2,6 +2,7 @@
 debug_clicks/
 qishui_auto.log
 qishui_auto.log.1
+.run_state.json
 .volume_state.json
 
 # 环境
