@@ -59,7 +59,9 @@ CENTER_TARGETS = {"领取奖励", "继续观看", "继续互动"}
 # 含这些标点的识别结果基本是整句文案，不是按钮
 PUNCT_BAN = ["，", ",", "。", "！", "!", "？", "?", "：", ":", "；", ";", "、", "…"]
 # 含这些词的是标题/说明文案，点了不会有反应
-WORD_BAN = ["完成", "福利", "条件", "要求", "说明", "提示", "规则", "任务", "活动", "倒计时"]
+WORD_BAN = ["完成", "福利", "条件", "要求", "说明", "提示", "规则", "任务", "活动", "倒计时",
+            # 勿扰系统的提示横幅（「免打扰已开启」右边那颗「关闭免打扰」一点就把勿扰关掉了）
+            "免打扰", "勿扰"]
 
 # 纯挡路的弹窗按钮（"悬浮窗播放"之类）。只在卡住时点，正常流程不碰它们。
 DISMISS_TEXTS = ["暂不使用", "暂不", "以后再说", "我知道了"]
@@ -105,6 +107,13 @@ BACK_LIMIT_TOTAL = 5
 BACK_INTERVAL = 180
 # 多久没有命中任何目标才考虑按返回（轮数）
 IDLE_ROUNDS_BEFORE_BACK = 60
+# 启动时如果手机还锁着，最多等主人手动解锁多少秒
+WAIT_UNLOCK_SEC = 180
+# 运行中每隔多少秒打一次“我还在跑”的心跳提示
+HEARTBEAT_SEC = 60
+# 开勿扰后系统会弹一条「免打扰已开启」的横幅（右边带「关闭免打扰」按钮），
+# 等它自己消失再开始点，避免点到那颗按钮把勿扰关掉
+BANNER_SETTLE_SEC = 7
 # App 被切到后台/崩了时，自动把它拉回前台（最多几次）
 AUTO_LAUNCH = True
 LAUNCH_MAX = 3
@@ -772,8 +781,11 @@ def try_dismiss(items):
     return False
 
 
-def find_and_click(screen, items, blocked):
-    """找到该点的位置就点，返回 (目标名, 落点)；没点返回 (None, None)。"""
+def find_and_click(screen, items, blocked, skip_targets=()):
+    """找到该点的位置就点，返回 (目标名, 落点)；没点返回 (None, None)。
+
+    skip_targets 里的目标名本次跳过（dry-run 用来做冷却，避免同一颗按钮反复预演）。
+    """
     sh, sw = screen.shape[:2]
     if not items:
         return None, None
@@ -789,6 +801,8 @@ def find_and_click(screen, items, blocked):
     for target in TARGETS:
         if target == "领取成功":
             continue  # 这个单独处理，见下面
+        if target in skip_targets:
+            continue
         cands = []
         for text, score, cx, cy, bounds in items:
             if not text_match(text, target):
@@ -819,6 +833,9 @@ def find_and_click(screen, items, blocked):
             return target, key
 
     # 2) 广告播完：右上角是「领取成功 ×」，点那颗 ×
+    if "领取成功" in skip_targets:
+        log("· 未找到: " + " / ".join(TARGETS))
+        return None, None
     done_item = None
     for text, score, cx, cy, bounds in items:
         if text_match(text, "领取成功"):
@@ -1167,6 +1184,11 @@ def dnd_enable():
     now = zen_get()
     if now:
         log("🔕 已临时打开勿扰（通知不会弹出来挡广告），退出会还原")
+        # ColorOS 会弹一条「免打扰已开启」的横幅，右边那颗「关闭免打扰」一点就把勿扰关了。
+        # 这里先把话说清楚，再等横幅自己消失才开始点。
+        log(f"   ⚠️ 系统刚弹的「免打扰已开启」横幅别去点，正在等它消失（{BANNER_SETTLE_SEC} 秒）")
+        time.sleep(BANNER_SETTLE_SEC)
+        log("   ✅ 横幅应该已经消失，开始识别")
     else:
         log("⚠️ 这个 ROM 不接受 adb 改勿扰，建议手动开一下勿扰，否则通知会误触")
     return True
@@ -1185,8 +1207,89 @@ def dnd_restore():
         state_drop("zen")
 
 
+def usage_brief():
+    """开跑前把“要人做的那几件事”说清楚，别让人对着滚动日志猜。"""
+    log("")
+    log("─" * 60)
+    log("  开跑前请确认这三件事：")
+    log("   1) 手机插着充电线。「插电保持唤醒」只在充电时生效；")
+    log("      不插线又中途熄屏的话，带密码的锁屏 adb 解不开。")
+    log("   2) 手动解锁手机，打开汽水音乐，进到「看广告领时长」页面。")
+    log("   3) 跑起来之后别碰手机、别点屏幕。脚本自己在点，")
+    log("      你手一碰它就会认错页面，反而卡住。")
+    log("")
+    log("  脚本会临时改三个系统设置，退出时自动还原：")
+    log("   · 媒体音量压到 0（广告静音）；从不主动调高，只往下压")
+    log("   · 打开「插电时保持唤醒」")
+    log("   · 打开勿扰模式（防止通知横幅盖住按钮，点成误触）")
+    log("  一个都不想让它改：--no-mute --no-keep-awake --no-dnd")
+    log("─" * 60)
+    log("")
+
+
+def preflight(args):
+    """
+    开跑前的体检：把“能不能跑”当场判给用户看。
+
+    返回 True 表示可以开始；False 表示条件不满足，原因已经打在屏幕上。
+    """
+    screen = screenshot()
+    if screen is None:
+        log("❌ 截不到屏。请确认数据线支持传输、手机上点了「允许 USB 调试」。")
+        return False
+    h, w = screen.shape[:2]
+    if w > h:
+        log(f"❌ 现在是横屏（{w}x{h}）。请把手机转回竖屏——横屏下点位会偏。")
+        return False
+    log(f"✅ 画面 {w}x{h}，竖屏，截图正常")
+
+    ch = is_charging()
+    if ch is True:
+        log("✅ 正在充电，「插电保持唤醒」会生效，中途不会熄屏")
+    elif ch is False:
+        log("⚠️ 手机没在充电：「插电保持唤醒」不生效，中途熄屏就锁死（有密码解不开）")
+        log("   👉 建议插上线；现在先继续跑，但别走开太久")
+    else:
+        log("⚠️ 读不到充电状态，按“没充电”对待：长跑前建议插线")
+
+    if keyguard_showing():
+        log("🔒 手机现在锁着。带密码的锁屏 adb 解不了，也不该绕过。")
+        log(f"   👉 请在手机上解锁（输密码/图案），我等你，最多 {WAIT_UNLOCK_SEC} 秒……")
+        end = time.time() + WAIT_UNLOCK_SEC
+        unlocked = False
+        while time.time() < end:
+            time.sleep(5)
+            if keyguard_showing() is False:
+                unlocked = True
+                break
+            left = int(end - time.time())
+            if 0 < left and left % 30 < 5:
+                log(f"   还在等解锁……还剩 {left} 秒")
+        if not unlocked:
+            log("❌ 等不到解锁。先手动解开屏幕再重跑这个脚本吧。")
+            return False
+        log("✅ 已解锁，继续")
+
+    fg = current_focus()
+    if fg and PKG not in fg:
+        log(f"⚠️ 前台是 {fg}，不是汽水音乐")
+        log("   👉 请打开汽水音乐并进到「看广告领时长」页面（我先替你拉一下）")
+        launch_app()
+
+    got = volume_get()
+    stay = adb(["shell", "settings", "get", "global", "stay_on_while_plugged_in"], text=True)
+    stay_v = (stay.stdout or "").strip() if stay else "?"
+    log(f"ℹ️ 当前状态：媒体音量 {got[0] if got else '?'}"
+        f"，插电保持唤醒 {stay_v}（0=关），勿扰 zen_mode={zen_get()}（0=关）")
+
+    log("")
+    log("▶️ 3 秒后开始。从这里起请别碰手机。")
+    time.sleep(3)
+    return True
+
+
 def main():
-    global SERIAL, DRY_RUN, CLOSE_OFFSET_IDX
+    global SERIAL, DRY_RUN
 
     ap = argparse.ArgumentParser(description="汽水音乐自动看广告")
     ap.add_argument("--serial", default="", help="adb 设备序列号，多设备时指定")
@@ -1230,13 +1333,23 @@ def main():
     log(f"   目标   : {TARGETS}")
     log(f"   轮询   : {POLL_INTERVAL}s   置信度>={OCR_SCORE}")
     if DRY_RUN:
-        log("   ⚠️ dry-run 模式：只识别不点击")
+        log("   ⚠️ dry-run 模式：只识别不点击（换机型先这么试）")
 
     if not pick_device(args.serial):
         return 1
 
     log(f"   设备   : {SERIAL}")
     log(f"   日志   : {LOG_PATH}")
+
+    usage_brief()
+
+    try:
+        ready = preflight(args)
+    except KeyboardInterrupt:
+        log("👋 已取消，手机没被改过，可以直接走。")
+        return 1
+    if not ready:
+        return 1
 
     prune_debug_dir()
 
@@ -1264,6 +1377,7 @@ def main():
         except Exception as e:
             log(f"⚠️ 打开勿扰失败（不影响继续跑）: {e}")
 
+    started_at = time.time()
     try:
         return run_loop(args)
     finally:
@@ -1281,21 +1395,38 @@ def main():
         except Exception:
             pass
 
+        mins = (time.time() - started_at) / 60.0
+        log("")
+        log("─" * 60)
+        log(f"  收工：跑了 {mins:.1f} 分钟，累计点击 {click_seq} 次")
+        log("  已还原：媒体音量 / 插电保持唤醒 / 勿扰模式")
+        log("  手机现在是原样，不用管了，可以直接拔线。")
+        log(f"  日志：{LOG_PATH}")
+        log(f"  调试图：{DEBUG_DIR}（只留最近 {DEBUG_KEEP} 张）")
+        log("─" * 60)
+
 
 def run_loop(args):
     """主循环。拆出来是为了让外面的 finally 一定能跑到。"""
-    global CLOSE_OFFSET_IDX, click_seq
+    global CLOSE_OFFSET_IDX
 
     ocr_ready = False
     miss_count = 0
     pending = None
     dead_fails = {}
+    dry_hold = {}         # dry-run 里每个目标的冷却截止时间，避免同一颗按钮反复预演
     portrait_warned = False
+    banner_warned = False
     last_back_ts = 0.0
     back_count = 0
     last_pruned_seq = -1
     last_kg_check = 0.0
+    last_beat = 0.0
     started = time.time()
+
+    log("👀 开始盯屏幕：广告在播的时候会一直显示「未找到」，那是正常等待，不是卡住。")
+    log("   （想停下来就按 Ctrl+C，脚本会把手机设置还原干净再退）")
+    log("")
 
     while True:
         if args.minutes and (time.time() - started) / 60.0 >= args.minutes:
@@ -1327,6 +1458,16 @@ def run_loop(args):
 
             items = run_ocr(screen)
             sig = screen_signature(items)
+
+            # 勿扰横幅还挂在屏幕上（系统提示，右边那颗「关闭免打扰」一点就把勿扰关了）：
+            # 这一帧什么都不点，等它自己走。
+            if any("免打扰" in normalize_text(t) or "勿扰" in normalize_text(t)
+                   for t, s, x, y, b in items):
+                if not banner_warned:
+                    banner_warned = True
+                    log("· 屏幕上还有勿扰提示横幅，先不动，等它消失")
+                time.sleep(2)
+                continue
 
             # 直播间：顶部同时出现「关注」和「直播」字样才认定，避免普通页面误判。
             # 但广告落地页也常有「进入直播」按钮，那种页面上有可点的目标，
@@ -1377,13 +1518,20 @@ def run_loop(args):
                         log(f"· 下次改试偏移 {CLOSE_OFFSETS[CLOSE_OFFSET_IDX]*100:.1f}% 屏宽")
 
             blocked = {k for (s, k), v in dead_fails.items() if s == sig and v >= DEAD_LIMIT}
+            # dry-run 下画面不会变，靠“目标冷却”去重：OCR 每帧都有噪声，
+            # 用画面指纹去重靠不住（实测同一颗按钮会被预演几十次）
+            skip_now = tuple(t for t, until in dry_hold.items() if until > time.time()) if DRY_RUN else ()
 
-            clicked, key = find_and_click(screen, items, blocked)
+            clicked, key = find_and_click(screen, items, blocked, skip_now)
             if clicked:
                 miss_count = 0
                 # dry-run 没真的点，画面当然不会变，这时候不能进“点没点到”的判定，
                 # 否则会把落点一路推偏，看它想点哪就不准了
                 pending = None if DRY_RUN else (sig, key, clicked)
+                if DRY_RUN:
+                    dry_hold[clicked] = time.time() + 25
+                    if len(dry_hold) > 50:
+                        dry_hold.clear()
                 if clicked in NO_COOLDOWN_TARGETS:
                     log(f"⚡ 「{clicked}」已点，立刻继续识别")
                     time.sleep(0.8)
@@ -1418,6 +1566,18 @@ def run_loop(args):
             time.sleep(POLL_INTERVAL)
             miss_count += 1
 
+            # 心跳：一分钟说一句“我还在跑，现在在等什么”，挂机时看着不心慌
+            if time.time() - last_beat >= HEARTBEAT_SEC:
+                last_beat = time.time()
+                hint = ""
+                for t, s, x, y, b in items:
+                    if "秒后" in t:
+                        hint = f"（广告倒计时：{normalize_text(t)}）"
+                        break
+                log(f"⏱ 已跑 {(time.time() - started) / 60.0:.1f} 分钟"
+                    f" · 累计点击 {click_seq} 次"
+                    f" · 这一页没找到按钮{hint}，等着就行")
+
             # 前台不是汽水音乐（被切走、崩了、误触进了别的 App）就把它拉回来。
             # 只在长时间没命中时做，避免跟你抢手机。
             if (AUTO_LAUNCH and not args.no_launch and miss_count
@@ -1446,10 +1606,12 @@ def run_loop(args):
                 prune_debug_dir()
 
         except KeyboardInterrupt:
-            log("\n已停止")
+            log("")
+            log("👋 收到 Ctrl+C，正在把手机设置还原……")
             return 0
         except Exception as e:
-            log(f"⚠️ 出错: {type(e).__name__}: {e}")
+            log(f"⚠️ 出错（不影响已还原的设置）: {type(e).__name__}: {e}")
+            log("   5 秒后重试；一直报这个就把日志发出来")
             time.sleep(5)
 
 
