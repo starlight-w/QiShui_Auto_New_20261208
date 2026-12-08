@@ -1,5 +1,5 @@
 @echo off
-chcp 65001 >nul
+chcp 65001 >nul <nul
 title 汽水音乐自动看广告
 cd /d "%~dp0"
 

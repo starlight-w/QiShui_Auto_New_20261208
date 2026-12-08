@@ -1,5 +1,5 @@
 @echo off
-chcp 65001 >nul
+chcp 65001 >nul <nul
 title 汽水音乐自动看广告 - 安装
 cd /d "%~dp0"
 
@@ -113,6 +113,7 @@ rem ============================================================
 
 rem ---------- 扫一遍所有可能的位置 ----------
 :scan
+if exist "%~dp0python_path.txt" call :read_saved
 call :try py -3.12
 call :try py -3.11
 call :try py -3.10
@@ -133,6 +134,14 @@ for /d %%D in ("%LOCALAPPDATA%\uv\python\cpython-3.12*") do call :try "%%~fD\pyt
 for /d %%D in ("%LOCALAPPDATA%\uv\python\cpython-3.11*") do call :try "%%~fD\python.exe"
 goto :eof
 
+rem ---------- 读上次记住的路径 ----------
+:read_saved
+set "PYPATH="
+for /f "usebackq delims=" %%p in ("%~dp0python_path.txt") do if not defined PYPATH set "PYPATH=%%p"
+if not defined PYPATH goto :eof
+call :try "%PYPATH%"
+goto :eof
+
 rem ---------- 试一个解释器，版本合格就记下来 ----------
 :try
 if defined PYEXE goto :eof
@@ -141,32 +150,74 @@ if errorlevel 1 goto :eof
 set "PYEXE=%*"
 goto :eof
 
-rem ---------- 一个都没有：用 winget 装一个（会先问） ----------
+rem ============================================================
+rem  一个都没有：把选择权交给你，别替你决定
+rem ============================================================
 :auto_install
 set "WG="
 if exist "%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe" set "WG=%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe"
 if not defined WG for %%W in (winget.exe) do set "WG=%%~$PATH:W"
+
+echo.
+echo [提示] 这台电脑上没找到能用的 Python（本脚本需要 3.9 ~ 3.12）。
+echo        怎么处理由你定，下面四选一：
+echo.
+echo   1  让脚本用 winget 装官方 Python 3.12
+if defined WG echo         用户级安装、不需要管理员、约 25MB、不往系统 PATH 里塞东西
+if defined WG echo         装完随时能在「设置 - 应用 - 已安装的应用」里卸载
+if not defined WG echo         这台机器上没有 winget，这一项用不了，请选 2 或 3
+echo   2  我自己去 python.org 下安装包，装好回来点一下
+echo         脚本帮你打开下载页，装的时候记得勾 Add Python to PATH
+echo   3  我机器上已经有 3.12，只是没在 PATH 里，我把路径告诉你
+echo         路径会记进 python_path.txt，下次不用再输
+echo   Q  先不装，退出（以后装好了再双击 安装.bat 就行）
+echo.
+set "SEL="
+set /p "SEL=输入 1 / 2 / 3 / Q 后回车（直接回车 = Q）："
+if not defined SEL goto :eof
+rem 去掉空格和可能的回车残留，只留第一个字符，防止手抖多打个空格
+set "SEL=%SEL: =%"
+set "SEL=%SEL:~0,1%"
+if /i "%SEL%"=="1" goto :ai_winget
+if /i "%SEL%"=="2" goto :ai_manual
+if /i "%SEL%"=="3" goto :ai_path
+echo 没看懂这个选项，按 Q 处理，先退出。
+goto :eof
+
+rem ---- 选项 1：winget 装 ----
+:ai_winget
 if not defined WG (
-    echo [提示] 这台机器上没有 winget，没法自动装 Python。
+    echo 这台机器上没有 winget，请选 2 或 3。
     goto :eof
 )
-echo.
-echo [提示] 没找到可用的 Python，可以用 winget 装一个官方的 3.12：
-echo          · 用户级安装，不需要管理员权限
-echo          · 约 25MB，装在 %LOCALAPPDATA%\Programs\Python\Python312
-echo          · 只对你这个账户生效，随时能在「应用 ^& 功能」里卸载
-echo.
-set "ANS="
-set /p "ANS=现在装吗？输 Y 回车 = 装，直接回车 = 跳过："
-if /i not "%ANS%"=="Y" (
-    echo         已跳过自动安装。
-    goto :eof
-)
-echo.
-echo         正在安装，可能要两三分钟，别关这个窗口...
+echo 正在安装，可能要两三分钟，别关这个窗口...
 call "%WG%" install -e --id Python.Python.3.12 --scope user --accept-source-agreements --accept-package-agreements --silent --disable-interactivity
-echo.
-echo         装完了，重新找一遍...
+echo 装完了，重新找一遍...
 call :scan
-if not defined PYEXE echo         winget 装完仍没找到可用的 Python，可能装到了别的位置。
+if not defined PYEXE echo 装完仍没找到可用的 Python，可以返回去选 3，直接把 python.exe 路径给我。
+goto :eof
+
+rem ---- 选项 2：自己去装 ----
+:ai_manual
+echo 正在打开 python.org 下载页...
+start "" "https://www.python.org/downloads/"
+echo 装的时候记得勾 Add Python to PATH，装好回来按任意键，我重新找一遍...
+pause >nul
+call :scan
+if not defined PYEXE echo 还是没找到。也可以退回去选 3，直接把 python.exe 的路径给我。
+goto :eof
+
+rem ---- 选项 3：我自己指路径 ----
+:ai_path
+set "PYPATH="
+set /p "PYPATH=把 python.exe 的完整路径粘进来（也可以把文件直接拖进这个窗口）后回车："
+if not defined PYPATH goto :eof
+set PYPATH=%PYPATH:"=%
+call :try "%PYPATH%"
+if not defined PYEXE (
+    echo 这个路径没通过检查：要么文件不存在，要么版本不是 3.9 ~ 3.12。
+    goto :eof
+)
+echo %PYPATH%>"%~dp0python_path.txt"
+echo 已记住：%PYPATH%
 goto :eof

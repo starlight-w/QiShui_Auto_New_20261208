@@ -10,6 +10,7 @@ qishui_auto.log.1
 venv/
 __pycache__/
 *.pyc
+python_path.txt
 
 # adb（体积大，由 安装.bat 自动下载）
 platform-tools/
