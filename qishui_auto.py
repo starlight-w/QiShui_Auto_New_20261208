@@ -124,6 +124,7 @@ SERIAL = ""          # 多设备时用 --serial 指定
 DRY_RUN = False      # 只认字不点击，换手机调试用
 ocr_engine = None
 click_seq = 0
+dark_hits = 0    # 连续暗帧计数，用来区分“真熄屏”和“偶尔一帧黑”
 
 
 def log(msg=""):
@@ -808,14 +809,45 @@ def screen_signature(items):
     return "|".join(sorted(parts))
 
 
+def screen_awake():
+    """
+    问系统：屏幕到底亮着没有。
+
+    只看截图亮度会误判——转场、锁屏预览、投屏都可能突然吐一帧全黑。
+    这时候要是当熄屏处理，就会发唤醒键加一记上滑，把当前页面直接滑走
+    （实测把微信聊天划动了）。读不到状态就返回 None，由连续暗帧兜底。
+    """
+    r = adb(["shell", "dumpsys", "power"], text=True)
+    if r is None or r.returncode != 0 or not r.stdout:
+        return None
+    m = re.search(r"mWakefulness=(\w+)", r.stdout)
+    if not m:
+        return None
+    return m.group(1).lower() == "awake"
+
+
 def ensure_screen_on(img):
-    """黑屏大概率是熄屏了，发个唤醒键。返回 True 表示这一帧可用。"""
+    """画面偏暗时先问系统电源状态，确认真熄屏了才发唤醒键。True 表示这一帧可用。"""
+    global dark_hits
     if img is None:
         return False
     if float(img.mean()) > DARK_MEAN:
+        dark_hits = 0
         return True
+
+    awake = screen_awake()
+    if awake is True:
+        log("· 这帧偏暗但系统说屏幕亮着（转场/动画），跳过，不乱滑")
+        return False
+
+    dark_hits += 1
+    if awake is None and dark_hits < 2:
+        log("· 读到暗帧，再确认一帧")
+        return False
+
+    dark_hits = 0
     h, w = img.shape[:2]
-    log("💡 屏幕像是黑的，发唤醒键")
+    log("💡 屏幕已熄，发唤醒键")
     adb(["shell", "input", "keyevent", "224"])   # KEYCODE_WAKEUP
     time.sleep(1.0)
     # 上滑解锁，坐标按实际分辨率算，换机型不会滑到屏幕外面
