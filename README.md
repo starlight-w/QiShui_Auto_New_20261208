@@ -12,14 +12,18 @@
 - Python **3.9 ~ 3.12**（3.13 和 3.14 都装不上：`rapidocr-onnxruntime` 最新版 1.4.4 的上限是 `<3.13`）
 - 手机开「USB 调试」，数据线能传数据
 
-`安装.bat` 会自己挑版本：先试 `py -3.12/3.11/3.10/3.9`，再试 PATH 里的 `python`，再扫官方安装目录和 `uv` 管理的解释器，逐个做版本闸门，**只认 3.9~3.12**。
+`安装.bat` 会自己挑版本：先试 `py -3.12/3.11/3.10/3.9`，再试 PATH 里的 `python`，再扫官方安装目录和 `uv` 管理的解释器，逐个做版本闸门，**只认 3.9~3.12**。PATH 里那个 `python` 如果是 Windows 商店的假入口（一调就弹微软商店），会被直接跳过，不会弹窗。
 
 **完全没装 Python 也行**：找不到的时候它不会替你决定，而是给出四个选项——
 
-1. 让脚本用 winget 装官方 Python 3.12（用户级、约 25MB、不需要管理员、不往系统 PATH 里塞东西，装完自己接着往下走）
-2. 自己去 python.org 下载（脚本帮你打开下载页，装好回来按任意键，它重新找）
-3. 机器上已经有 3.12 只是没在 PATH 里，直接把 `python.exe` 路径给它（拖进窗口也行），会记进 `python_path.txt`，下次不用再输
+1. 脚本自己下载 Python 官方安装包（约 26MB）并静默装好：用户级、不需要管理员密码、**不写系统 PATH**、不建快捷方式，装完自动接着往下走
+2. 脚本帮你打开 python.org 下载页，你自己装（装的时候勾 `Add Python to PATH`）
+3. 机器上其实有 3.12 只是没在 PATH 里，把 `python.exe` 路径给它（拖进窗口也行），记进 `python_path.txt`，下次不用再输
 4. 先不装，退出
+
+选项 1 不依赖 winget（精简版 / LTSC / ghost 系统上 winget 常常没有或坏了），直接用系统自带的 `curl` 或 PowerShell 从三个镜像按序下载（华为云 → npmmirror → python.org），**下完先校验数字签名**，必须是 `Python Software Foundation` 签的才装；签名不对就删包不装。
+
+签名校验分三种结果，不会一刀切：签名有效 → 直接装；签名无效 → 拒绝安装（可能是劫持或二次打包）；**本机根本没法校验**（极少数系统被安全软件或精简工具改过）→ 把情况说清楚，让你自己选「信这个下载源继续装」还是「走官网」。
 
 直接回车等于选项 4，不会误装任何东西。
 
@@ -29,6 +33,18 @@
 set QISHUI_PYTHON=D:\Python312\python.exe
 安装.bat
 ```
+
+### 安装器对电脑做了什么（改动都在明面上）
+
+| 动作 | 位置 | 怎么撤销 |
+|---|---|---|
+| 下载安装包 | 程序目录 `python_setup.exe` | 装完脚本自己删掉 |
+| 装 Python 3.12.10 | `%LOCALAPPDATA%\Programs\Python\Python312` | 设置 → 应用 → 「Python 3.12.10」卸载，目录和注册项都会一起清掉 |
+| 安装日志 | 程序目录 `python_install.log` | 直接删 |
+| 虚拟环境 + 依赖 | 程序目录 `.venv` | 直接删，下次跑 `安装.bat` 重建 |
+| 下载 adb | 程序目录 `platform-tools\` | 直接删 |
+
+Python 是装在你自己账户下的，**不写系统 PATH**，所以你电脑上原有的 python 版本不会被打乱；卸载后不留残留（实测：卸载后目录消失、注册表无 Python 项）。全程不需要管理员权限，也不会弹 UAC。
 
 ## 快速开始
 
@@ -109,9 +125,9 @@ set QISHUI_PYTHON=D:\Python312\python.exe
 | 现象 | 处理 |
 |---|---|
 | 安装报 `No matching distribution found for rapidocr-onnxruntime` | Python 太新（3.13/3.14）。装 Python 3.12，或用 `set QISHUI_PYTHON=<3.12的python.exe路径>` 后重跑 `安装.bat`；旧的 `.venv` 会被自动删掉重建 |
-| 电脑上压根没有 Python | 跑 `安装.bat`，它会给你四个选项（winget 自动装 / 自己去装 / 指路径 / 退出），直接回车是退出，不会替你装 |
+| 电脑上压根没有 Python | 跑 `安装.bat`，四个选项里选 1：它自己下官方安装包、校验签名、静默装好。直接回车是退出，不会替你装 |
 | 想换一个 Python 用 | 删掉目录里的 `python_path.txt` 再跑 `安装.bat`，或 `set QISHUI_PYTHON=<新路径>` |
-| winget 装完还是提示找不到 | 装到了别的路径：`dir /s /b %LOCALAPPDATA%\Programs\Python\python.exe`，拿到路径后 `set QISHUI_PYTHON=<该路径>` 再跑一次 |
+| 装完还是提示找不到 | 一般装在 `%LOCALAPPDATA%\Programs\Python\Python312`；装到别处就 `dir /s /b python.exe` 找到路径，`set QISHUI_PYTHON=<该路径>` 再跑一次 |
 | 刷「截图失败」 | 线只供电或没授权；换线、点允许，`adb kill-server` 后重插 |
 | 能认字但点不动 | 少数 HyperOS 机型锁了模拟点击，开发者选项开「USB 调试（安全设置）」；ColorOS 15 没有这个开关，别找 |
 | 一直「未找到」 | 不在领时长页，或广告还在播 |
