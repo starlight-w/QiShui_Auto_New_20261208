@@ -6,7 +6,7 @@
 
 **第 0 步：把文件下载下来并解压**
 
-打开仓库主页：<https://github.com/starlight-w/QiShui_Auto_New_20261208>
+打开仓库主页：<https://github.com/starlight-w/qishui-auto-20261208>
 
 - 页面上方有一个绿色按钮，**英文界面写 `Code`，中文界面写「代码」**，点它。
 - 展开的菜单最底下点 **`Download ZIP`（中文界面「下载 ZIP」）**，浏览器开始下载。
